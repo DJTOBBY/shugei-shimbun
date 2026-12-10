@@ -1,0 +1,230 @@
+name: OGP画像の生成
+
+# issues/ に新しいHTMLが追加されたら、その号の1面を 1200x630 で撮影して og/ に commit する。
+# これまで手元のMacのChromeでやっていた作業を、ランナー側に移したもの。
+#
+# 手元で先に og/YYYY-MM-DD.png を作って push してある場合は、何もしない（上書きしない）。
+# 撮り直したいときは workflow_dispatch で force=true を指定する。
+#
+# 注意: macOSはヒラギノ、ランナーはNotoでレンダリングするため、字形は完全には一致しない。
+#       font-family の最終候補に "Noto Sans JP" / "Noto Serif JP" が入っているため、
+#       明朝・ゴシックの区別は保たれる。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'issues/**.html'
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: '対象の号（例: 2026-12-04）。"missing" で og/ に無い号をすべて生成'
+        required: true
+        default: 'missing'
+      force:
+        description: 'true なら既存のPNGも撮り直す'
+        required: false
+        default: 'false'
+      dry_run:
+        description: 'true なら commit せず、確認用の画像だけ残す'
+        required: false
+        default: 'false'
+
+# 連続pushで撮影が重ならないようにする（commitの衝突を防ぐ）
+concurrency:
+  group: generate-og
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2          # 直前のコミットと比較するため
+
+      - name: 対象の号を決める
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_ISSUE: ${{ github.event.inputs.issue }}
+          IN_FORCE: ${{ github.event.inputs.force }}
+        run: |
+          set -euo pipefail
+          FORCE=false
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            # set -e のもとでは [ ... ] && VAR=x が偽のときに落ちるので if で書く
+            if [ "$IN_FORCE" = "true" ]; then FORCE=true; fi
+            if [ "$IN_ISSUE" = "missing" ]; then
+              CAND=$(ls issues/*.html 2>/dev/null | xargs -n1 basename 2>/dev/null | sed 's/\.html$//' || true)
+            else
+              # 日付の形だけ受け付ける（任意の文字列をパスに使わせない）
+              if ! printf '%s' "$IN_ISSUE" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'; then
+                echo "::error::issue の形式が不正です: $IN_ISSUE（YYYY-MM-DD か missing）"
+                exit 1
+              fi
+              CAND="$IN_ISSUE"
+            fi
+          else
+            # このpushで「追加（A）」された号だけを拾う。既存号の修正では撮らない。
+            CAND=$(git diff --name-only --diff-filter=A HEAD~1 HEAD -- 'issues/*.html' \
+                   | xargs -n1 basename 2>/dev/null | sed 's/\.html$//' || true)
+          fi
+
+          # 実在する号で、かつ（force でなければ）PNGが無いものに絞る
+          TARGETS=""
+          for s in $CAND; do
+            [ -f "issues/$s.html" ] || { echo "該当なし: issues/$s.html"; continue; }
+            if [ "$FORCE" != "true" ] && [ -f "og/$s.png" ]; then
+              echo "既存のためスキップ: og/$s.png"
+              continue
+            fi
+            TARGETS="$TARGETS $s"
+          done
+          TARGETS=$(echo $TARGETS)
+
+          if [ -z "$TARGETS" ]; then
+            echo "撮影対象はありません"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "撮影対象: $TARGETS"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "targets=$TARGETS" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 日本語フォントを入れる
+        if: steps.pick.outputs.found == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            fonts-noto-cjk fonts-noto-cjk-extra
+          # CSSが要求する Google Fonts 名（Noto Sans JP / Noto Serif JP）を
+          # パッケージの実体（Noto Sans CJK JP / Noto Serif CJK JP）に向ける
+          sudo mkdir -p /etc/fonts/conf.d
+          sudo tee /etc/fonts/conf.d/99-noto-jp-alias.conf > /dev/null <<'XML'
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+          <fontconfig>
+            <alias binding="same">
+              <family>Noto Sans JP</family>
+              <accept><family>Noto Sans CJK JP</family></accept>
+            </alias>
+            <alias binding="same">
+              <family>Noto Serif JP</family>
+              <accept><family>Noto Serif CJK JP</family></accept>
+            </alias>
+          </fontconfig>
+          XML
+          fc-cache -f > /dev/null
+          echo "── 解決結果 ──"
+          fc-match "Noto Serif JP"
+          fc-match "Noto Sans JP"
+          fc-match serif
+          fc-match sans-serif
+
+      - name: Chromeを確認する
+        if: steps.pick.outputs.found == 'true'
+        id: chrome
+        run: |
+          set -euo pipefail
+          for c in google-chrome google-chrome-stable chromium-browser chromium; do
+            if command -v "$c" > /dev/null 2>&1; then
+              echo "bin=$c" >> "$GITHUB_OUTPUT"
+              echo "使用: $c ($($c --version))"
+              exit 0
+            fi
+          done
+          echo "::error::ランナーにChromeが見つかりませんでした"
+          exit 1
+
+      - name: 撮影する
+        if: steps.pick.outputs.found == 'true'
+        env:
+          CHROME: ${{ steps.chrome.outputs.bin }}
+          TARGETS: ${{ steps.pick.outputs.targets }}
+        run: |
+          set -euo pipefail
+          mkdir -p og
+          for SLUG in $TARGETS; do
+            echo "────── $SLUG ──────"
+
+            # toolbar を隠した一時ファイルを作る（手元の手順と同じ）
+            python3 - "issues/$SLUG.html" /tmp/og-src.html <<'PY'
+          import sys
+          src, dst = sys.argv[1], sys.argv[2]
+          s = open(src, encoding='utf-8').read()
+          needle = '<div class="toolbar no-print">'
+          if needle not in s:
+              sys.exit('toolbar の div が見つかりません: ' + src)
+          s = s.replace(needle, '<div class="toolbar no-print" style="display:none">', 1)
+          open(dst, 'w', encoding='utf-8').write(s)
+          PY
+
+            "$CHROME" --headless --no-sandbox --disable-dev-shm-usage --disable-gpu \
+              --user-data-dir=/tmp/chrome-og-$SLUG --hide-scrollbars \
+              --force-device-scale-factor=1 \
+              --screenshot="og/$SLUG.png" --window-size=1200,630 \
+              --virtual-time-budget=5000 "file:///tmp/og-src.html"
+
+            # 1200x630 で、豆腐だらけの真っ白画像になっていないかを見る
+            python3 - "og/$SLUG.png" <<'PY'
+          import struct, sys, zlib
+          p = sys.argv[1]
+          d = open(p, 'rb').read()
+          w, h = struct.unpack('>II', d[16:24])
+          if (w, h) != (1200, 630):
+              sys.exit(f'::error::{p} のサイズが {w}x{h} です（1200x630 を期待）')
+          # PNGは圧縮が効くので、中身が単色に近いと極端に小さくなる
+          if len(d) < 40_000:
+              sys.exit(f'::error::{p} が {len(d)} バイトしかありません。'
+                       'フォントが当たらず白紙になっている可能性があります')
+          print(f'✓ {p}  {w}x{h}  {len(d):,} バイト')
+          PY
+
+            # 確認用には今回撮ったものだけを渡す（og/ 全部を上げないため）
+            mkdir -p /tmp/og-out && cp "og/$SLUG.png" /tmp/og-out/
+          done
+
+      - name: dry_run であることを知らせる
+        if: steps.pick.outputs.found == 'true' && github.event.inputs.dry_run == 'true'
+        run: echo "::notice::dry_run のため commit しません。画像は og-images アーティファクトで確認してください"
+
+      - name: 確認用にアップロードする
+        if: steps.pick.outputs.found == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: og-images
+          path: /tmp/og-out/*.png
+          retention-days: 14
+
+      - name: commit して push する
+        if: steps.pick.outputs.found == 'true' && github.event.inputs.dry_run != 'true'
+        run: |
+          set -euo pipefail
+          # og/ 以外は絶対に触らない（他の作業を巻き込まないため）
+          git add -- 'og/*.png'
+          if git diff --cached --quiet; then
+            echo "変更はありません"
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "OGP画像を生成（${{ steps.pick.outputs.targets }}）"
+          # push の paths フィルタは issues/**.html なので、この commit では再発火しない。
+          # 発行直後に別の commit が来ていても落ちないように、rebase して3回まで試す。
+          for i in 1 2 3; do
+            if git push origin HEAD:main; then
+              echo "✓ push しました"
+              exit 0
+            fi
+            echo "push が弾かれました。rebase して再試行します ($i/3)"
+            git fetch origin main
+            git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                rebase origin/main
+          done
+          echo "::error::push できませんでした"
+          exit 1
